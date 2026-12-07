@@ -48,6 +48,14 @@ class CacheControlAdapter(HTTPAdapter):
             self.cache, cache_etags=cache_etags, serializer=serializer
         )
 
+        # Integrity tag of the verified cache version each in-flight
+        # request's conditional headers were derived from.  Keyed by the
+        # PreparedRequest so the 304 handling in build_response() can gate
+        # the cache update without mutating the request itself.
+        self._conditional_tokens: weakref.WeakKeyDictionary[
+            PreparedRequest, bytes
+        ] = weakref.WeakKeyDictionary()
+
     def send(
         self,
         request: PreparedRequest,
@@ -72,7 +80,18 @@ class CacheControlAdapter(HTTPAdapter):
                 return self.build_response(request, cached_response, from_cache=True)
 
             # check for etags and add headers if appropriate
-            request.headers.update(self.controller.conditional_headers(request))
+            conditional_headers, integrity_token = (
+                self.controller.conditional_request_headers(request)
+            )
+            request.headers.update(conditional_headers)
+            # Arm the strict 304 gate only when CacheControl itself added
+            # conditional headers derived from a verified entry.  If no
+            # conditional headers were added (or the cache is not
+            # integrity-protected), the legacy 304 handling applies.
+            if conditional_headers and integrity_token is not None:
+                self._conditional_tokens[request] = integrity_token
+            else:
+                self._conditional_tokens.pop(request, None)
 
         resp = super().send(request, stream, timeout, verify, cert, proxies)
 
@@ -104,8 +123,14 @@ class CacheControlAdapter(HTTPAdapter):
                 # that we've been expired already or that we simply
                 # have an etag. In either case, we want to try and
                 # update the cache if that is the case.
+                #
+                # For an integrity-protected cache, the token records the
+                # exact verified version the conditional headers came from;
+                # update_cached_response() refuses to apply the 304 unless
+                # that version is still the current valid cache entry.
+                expected_token = self._conditional_tokens.get(request)
                 cached_response = self.controller.update_cached_response(
-                    request, response
+                    request, response, expected_token=expected_token
                 )
 
                 if cached_response is not response:

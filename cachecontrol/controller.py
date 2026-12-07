@@ -14,11 +14,12 @@ import re
 import time
 import weakref
 from email.utils import parsedate_tz
-from typing import TYPE_CHECKING, Collection, Mapping
+from typing import IO, TYPE_CHECKING, Collection, Mapping, cast
 
 from requests.structures import CaseInsensitiveDict
 
 from cachecontrol.cache import DictCache, SeparateBodyBaseCache
+from cachecontrol.integrity import IntegrityProtectedCache
 from cachecontrol.serialize import Serializer
 
 if TYPE_CHECKING:
@@ -144,27 +145,65 @@ class CacheController:
         """
         Load a cached response, or return None if it's not available.
         """
+        response, _integrity_token = self._load_cache_entry(request)
+        return response
+
+    def _load_cache_entry(
+        self, request: PreparedRequest
+    ) -> tuple[HTTPResponse | None, bytes | None]:
+        """
+        Load and deserialize a cache entry.
+
+        Returns ``(response, integrity_token)``.  For an
+        :class:`~cachecontrol.caches.SeparateBodyFileCache` with an
+        ``integrity_key`` configured, the entry is only returned after the
+        cache has authenticated the cache key, metadata (status, headers
+        and Vary selection) and the raw body; ``integrity_token`` is the
+        authenticator tag identifying that exact verified version.  For
+        ordinary caches the token is ``None`` and the historical behaviour
+        is preserved.
+        """
         # We do not support caching of partial content: so if the request contains a
         # Range header then we don't want to load anything from the cache.
         if "Range" in request.headers:
-            return None
+            return None, None
 
-        cache_url = request.url
-        assert cache_url is not None
-        cache_data = self.cache.get(cache_url)
-        if cache_data is None:
-            logger.debug("No cache entry available")
-            return None
+        assert request.url is not None
+        cache_url = self.cache_url(request.url)
 
-        if isinstance(self.cache, SeparateBodyBaseCache):
-            body_file = self.cache.get_body(cache_url)
+        integrity_key = getattr(self.cache, "integrity_key", None)
+        cache_data: bytes | None
+        body_file: IO[bytes] | None
+        integrity_token: bytes | None
+        if isinstance(integrity_key, bytes):
+            protected_cache = cast(IntegrityProtectedCache, self.cache)
+            entry = protected_cache.load_entry(cache_url)
+            if entry is None:
+                logger.debug("No verified cache entry available")
+                return None, None
+            cache_data = entry.metadata
+            body_file = entry.body
+            integrity_token = entry.tag
         else:
-            body_file = None
+            cache_data = self.cache.get(cache_url)
+            if cache_data is None:
+                logger.debug("No cache entry available")
+                return None, None
+
+            if isinstance(self.cache, SeparateBodyBaseCache):
+                body_file = self.cache.get_body(cache_url)
+            else:
+                body_file = None
+            integrity_token = None
 
         result = self.serializer.loads(request, cache_data, body_file)
         if result is None:
             logger.warning("Cache entry deserialization failed, entry ignored")
-        return result
+            if isinstance(integrity_key, bytes) and body_file is not None:
+                # The verified handle is owned by the discarded entry.
+                body_file.close()
+            return None, None
+        return result, integrity_token
 
     def cached_request(self, request: PreparedRequest) -> HTTPResponse | Literal[False]:
         """
@@ -277,7 +316,19 @@ class CacheController:
         return False
 
     def conditional_headers(self, request: PreparedRequest) -> dict[str, str]:
-        resp = self._load_from_cache(request)
+        new_headers, _integrity_token = self.conditional_request_headers(request)
+        return new_headers
+
+    def conditional_request_headers(
+        self, request: PreparedRequest
+    ) -> tuple[dict[str, str], bytes | None]:
+        """
+        Return the conditional request headers derived from a cached entry,
+        together with the integrity tag of the exact verified version they
+        came from (``None`` for caches without integrity protection or when
+        no usable entry exists).
+        """
+        resp, integrity_token = self._load_cache_entry(request)
         new_headers = {}
 
         if resp:
@@ -289,7 +340,7 @@ class CacheController:
             if "last-modified" in headers:
                 new_headers["If-Modified-Since"] = headers["Last-Modified"]
 
-        return new_headers
+        return new_headers, integrity_token
 
     def _cache_set(
         self,
@@ -305,15 +356,33 @@ class CacheController:
         if isinstance(self.cache, SeparateBodyBaseCache):
             # We pass in the body separately; just put a placeholder empty
             # string in the metadata.
-            self.cache.set(
-                cache_url,
-                self.serializer.dumps(request, response, b""),
-                expires=expires_time,
-            )
-            # body is None can happen when, for example, we're only updating
-            # headers, as is the case in update_cached_response().
-            if body is not None:
-                self.cache.set_body(cache_url, body)
+            metadata = self.serializer.dumps(request, response, b"")
+            integrity_key = getattr(self.cache, "integrity_key", None)
+            if isinstance(integrity_key, bytes):
+                # Integrity-protected cache: publish metadata envelope and
+                # body as one ordered, authenticated commit.  ``body`` may
+                # be None for a header-only 304 update; in that case reuse
+                # the verified body handle attached to the cached response
+                # so the re-seal covers the exact pinned bytes.
+                protected_cache = cast(IntegrityProtectedCache, self.cache)
+                body_file: IO[bytes] | None = (
+                    cast("IO[bytes] | None", getattr(response, "_fp", None))
+                    if body is None
+                    else None
+                )
+                protected_cache.store_entry(
+                    cache_url, metadata, body, body_file=body_file
+                )
+            else:
+                self.cache.set(
+                    cache_url,
+                    metadata,
+                    expires=expires_time,
+                )
+                # body is None can happen when, for example, we're only updating
+                # headers, as is the case in update_cached_response().
+                if body is not None:
+                    self.cache.set_body(cache_url, body)
         else:
             self.cache.set(
                 cache_url,
@@ -469,20 +538,44 @@ class CacheController:
                     )
 
     def update_cached_response(
-        self, request: PreparedRequest, response: HTTPResponse
+        self,
+        request: PreparedRequest,
+        response: HTTPResponse,
+        expected_token: bytes | None = None,
     ) -> HTTPResponse:
         """On a 304 we will get a new set of headers that we want to
         update our cached value with, assuming we have one.
 
         This should only ever be called when we've sent an ETag and
         gotten a 304 as the response.
+
+        When ``expected_token`` is given (the integrity tag of the verified
+        entry the request's conditional headers were derived from), the
+        update only proceeds if that exact version is still the complete,
+        valid current entry in the cache.  If it was replaced, deleted or
+        fails verification in the meantime, the upstream 304 is returned
+        unchanged and nothing is written to the cache.
         """
         assert request.url is not None
         cache_url = self.cache_url(request.url)
-        cached_response = self._load_from_cache(request)
+        cached_response, current_token = self._load_cache_entry(request)
 
         if not cached_response:
             # we didn't have a cached response
+            return response
+
+        if expected_token is not None and current_token != expected_token:
+            # The version our conditional headers authenticated against is
+            # no longer the current verified entry (another process replaced
+            # or deleted it, or it now fails verification).  The 304 cannot
+            # be applied to a known body, so hand it back untouched and do
+            # not modify the cache.
+            logger.info(
+                "Cached version for %s changed or failed verification while "
+                "waiting for the 304; returning the upstream 304",
+                cache_url,
+            )
+            cached_response.close()
             return response
 
         # Lets update our headers with the headers from the new request:

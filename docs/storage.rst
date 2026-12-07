@@ -84,6 +84,92 @@ Here is an example of using the cache::
 
 ``SeparateBodyFileCache`` supports the same options as ``FileCache``.
 
+Verifying cache entries with an integrity key
+---------------------------------------------
+
+When several processes (or hosts sharing a directory) use the same cache
+directory, a cache file may be modified by something outside of
+CacheControl -- a corrupted write, a hand-edited file, or a different
+program.  Pass a 32-byte ``bytes`` value as ``integrity_key`` to
+``SeparateBodyFileCache`` to authenticate every entry with an HMAC-SHA256
+envelope::
+
+  import secrets
+
+  import requests
+  from cachecontrol import CacheControl
+  from cachecontrol.caches import SeparateBodyFileCache
+
+  # Generate once and distribute it to every process that shares the
+  # cache directory (for example via an environment variable).
+  integrity_key = secrets.token_bytes(32)
+
+  cache = SeparateBodyFileCache('.web_cache', integrity_key=integrity_key)
+  sess = CacheControl(requests.Session(), cache=cache)
+
+The key must be exactly 32 bytes of ``bytes``.  Passing ``None`` (the
+default) keeps the historical, unverified behaviour; any other non-``None``
+value raises ``ValueError`` when the cache is constructed::
+
+  SeparateBodyFileCache('.web_cache', integrity_key=b'short')
+  # ValueError: integrity_key must be None or exactly 32 bytes of bytes ...
+
+Every authenticated entry covers all of the data that determines a cache
+hit:
+
+* the cache key (the normalized request URL), so a valid entry cannot be
+  moved to a different key;
+* the serialized response metadata -- the status code and response headers;
+* the stored ``Vary`` request-header selection, while the usual `Vary
+  matching rules <https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Vary>`_
+  are unchanged;
+* the raw body bytes stored in the separate ``.body`` file, i.e. the bytes
+  before HTTP content decoding such as gzip decompression.
+
+Entries that have no integrity envelope (for example entries written by an
+unprotected ``SeparateBodyFileCache`` or an older version), entries signed
+with a different key, incomplete entries (missing body), and entries whose
+metadata or body no longer matches the authenticator are all treated as
+misses.  Conditional request headers (``If-None-Match`` /
+``If-Modified-Since``) are never taken from such entries, so a tampered
+entry cannot drive a conditional revalidation.
+
+Concurrency and streaming
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The body file is replaced atomically before the authenticated metadata
+envelope is committed, so concurrent readers can only observe a complete
+previous version, a complete new version, or a miss -- never a mixture of
+two versions.  Once a verified response has been handed to a caller with
+``stream=True``, its ``iter_content()`` and ``content`` reads continue to
+serve the exact authenticated body even if another process publishes a new
+response for the same key while the body is being read; the open file
+handle keeps the verified version.
+
+Revalidation with ``304 Not Modified``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When a stale authenticated entry carries an ETag or Last-Modified header,
+CacheControl adds the corresponding conditional headers and remembers the
+authenticator tag of the exact verified version they came from.  When the
+upstream replies ``304``, the cached entry is re-verified: the response
+headers are merged and the cached body is returned (``response.from_cache``
+is ``True``) only if that same version is still the complete, valid current
+entry in the cache.  If the version was replaced or deleted by another
+process while waiting for the upstream reply, or if it now fails
+verification, the upstream ``304`` is returned as-is with
+``from_cache=False`` and the cache is not written.  The same applies when
+the conditional headers did not originate from a verified entry.
+
+.. note::
+
+  The integrity key provides integrity and authenticity between cooperating
+  processes; it is not encryption -- cache contents are still stored as
+  ordinary files.  All processes sharing a directory must use the same key,
+  and the key must be kept secret from parties that are not allowed to write
+  cache entries.  Rotating the key makes existing authenticated entries
+  appear as misses (they are replaced as responses are fetched again).
+
 
 RedisCache
 ==========

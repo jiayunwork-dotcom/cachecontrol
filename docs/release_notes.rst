@@ -7,6 +7,19 @@
  Release Notes
 ===============
 
+Unreleased
+==========
+
+* Add an optional ``integrity_key`` (exactly 32 bytes of ``bytes``) to
+  ``SeparateBodyFileCache``.  When enabled, entries are HMAC-SHA256
+  authenticated over the cache key, response status/headers, Vary selection
+  and the raw pre-decoding body bytes; unauthenticated, tampered,
+  mismatched-key or incomplete entries are treated as misses.  The 304
+  revalidation path only applies a cached update when the conditional
+  headers came from a verified entry and that exact version is still the
+  current valid cache entry.  ``integrity_key=None`` (the default) preserves
+  the previous behaviour.
+
 0.14.3
 ======
 
