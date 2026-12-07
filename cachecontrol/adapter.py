@@ -14,6 +14,10 @@ from requests.adapters import HTTPAdapter
 from cachecontrol.cache import DictCache
 from cachecontrol.controller import PERMANENT_REDIRECT_STATUSES, CacheController
 from cachecontrol.filewrapper import CallbackFileWrapper
+from cachecontrol.only_if_cached import (
+    cache_only_miss_response,
+    has_only_if_cached_directive,
+)
 
 if TYPE_CHECKING:
     from requests import PreparedRequest, Response
@@ -69,15 +73,30 @@ class CacheControlAdapter(HTTPAdapter):
         """
         Send a request. Use the request information to see if it
         exists in the cache and cache the response if we need to and can.
+
+        A request carrying a standalone ``Cache-Control: only-if-cached``
+        directive is answered from the cache only: a cache hit is
+        returned as usual, while a cache miss yields a ``504 Gateway
+        Timeout`` response without contacting the origin server.
         """
         cacheable = cacheable_methods or self.cacheable_methods
+        cache_only = has_only_if_cached_directive(request.headers)
         if request.method in cacheable:
             try:
-                cached_response = self.controller.cached_request(request)
+                if cache_only:
+                    cached_response = self.controller.cache_only_request(request)
+                else:
+                    cached_response = self.controller.cached_request(request)
             except zlib.error:
                 cached_response = None
             if cached_response:
                 return self.build_response(request, cached_response, from_cache=True)
+
+            if cache_only:
+                # The request demanded a cached response and there is
+                # none: answer 504 without initiating a transport,
+                # adding conditional headers or modifying the cache.
+                return cache_only_miss_response(request)
 
             # check for etags and add headers if appropriate
             conditional_headers, integrity_token = (
@@ -92,6 +111,10 @@ class CacheControlAdapter(HTTPAdapter):
                 self._conditional_tokens[request] = integrity_token
             else:
                 self._conditional_tokens.pop(request, None)
+        elif cache_only:
+            # The method is not cacheable, so there can be no cached
+            # response to satisfy the cache-only demand with.
+            return cache_only_miss_response(request)
 
         resp = super().send(request, stream, timeout, verify, cert, proxies)
 

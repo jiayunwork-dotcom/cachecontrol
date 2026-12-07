@@ -51,6 +51,49 @@ Under the hood, the wrapper method of using CacheControl mentioned
 above is the same as this example.
 
 
+Cache-Only Requests (only-if-cached)
+====================================
+
+Sending a request with a standalone ``Cache-Control: only-if-cached``
+directive (no value; the directive name is matched case-insensitively)
+makes CacheControl answer it from the cache only.  A cache hit is
+returned as usual with ``from_cache == True``.  A cache miss produces
+a synthesized ``504 Gateway Timeout`` response with an empty body and
+``from_cache == False`` instead of contacting the origin server.  The
+cache-only check never modifies the cache, never adds conditional
+request headers and never initiates a transport.
+
+With the wrapper: ::
+
+  import requests
+  import cachecontrol
+
+  sess = cachecontrol.CacheControl(requests.Session())
+  resp = sess.get('http://example.com',
+                  headers={'Cache-Control': 'only-if-cached'})
+  if resp.status_code == 504:
+      print('not in the cache')
+
+The same works with a directly mounted adapter: ::
+
+  import requests
+  import cachecontrol
+
+  sess = requests.Session()
+  sess.mount('http://', cachecontrol.CacheControlAdapter())
+  resp = sess.get('http://example.com',
+                  headers={'Cache-Control': 'only-if-cached'})
+
+When the session is wrapped with ``CacheControl(...)``, the cache-only
+requirement follows the whole redirect chain: once the first hop
+carries the directive, every later hop is answered from the cache as
+well, even across hosts.  If a redirect leads to an adapter that is
+not a ``CacheControlAdapter``, that hop answers 504 without calling
+the adapter.  With ``allow_redirects=False`` the prepared
+``response.next`` request keeps the directive, so the chain can be
+continued manually with ``session.send(response.next)``.
+
+
 Use a Different Cache Store
 ===========================
 

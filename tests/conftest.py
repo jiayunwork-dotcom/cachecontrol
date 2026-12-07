@@ -6,6 +6,7 @@ from pprint import pformat
 
 import os
 import socket
+import threading
 
 import pytest
 
@@ -16,6 +17,8 @@ class SimpleApp:
     def __init__(self):
         self.etag_count = 0
         self.update_etag_string()
+        self.hit_count = 0
+        self.hit_count_lock = threading.Lock()
 
     def dispatch(self, env):
         path = env["PATH_INFO"][1:].split("/")
@@ -86,6 +89,35 @@ class SimpleApp:
         headers = [("Location", "/permalink")]
         start_response("301 Moved Permanently", headers)
         return [b"See: /permalink"]
+
+    def permanent_redirect_cacheable(self, env, start_response):
+        headers = [("Location", "/cache_60")]
+        start_response("301 Moved Permanently", headers)
+        return [b"See: /cache_60"]
+
+    def permanent_redirect_cross_host(self, env, start_response):
+        port = env.get("HTTP_HOST", ":").rsplit(":", 1)[-1]
+        headers = [("Location", f"http://localhost:{port}/cache_60")]
+        start_response("301 Moved Permanently", headers)
+        return [b"See: localhost"]
+
+    def redirect_loop(self, env, start_response):
+        headers = [("Location", "/redirect_loop")]
+        start_response("301 Moved Permanently", headers)
+        return [b"See: /redirect_loop"]
+
+    def counting(self, env, start_response):
+        """An uncacheable endpoint that proves origin hits by counting
+        them."""
+        with self.hit_count_lock:
+            self.hit_count += 1
+            count = self.hit_count
+        headers = [
+            ("Cache-Control", "no-store"),
+            ("Content-Type", "text/plain"),
+        ]
+        start_response("200 OK", headers)
+        return [f"hit {count}".encode("utf8")]
 
     def permalink(self, env, start_response):
         start_response("200 OK", [("Content-Type", "text/plain")])

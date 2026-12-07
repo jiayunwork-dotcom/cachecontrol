@@ -210,6 +210,25 @@ class CacheController:
         Return a cached response if it exists in the cache, otherwise
         return False.
         """
+        return self._cached_request(request, prune=True)
+
+    def cache_only_request(
+        self, request: PreparedRequest
+    ) -> HTTPResponse | Literal[False]:
+        """
+        Read-only variant of :meth:`cached_request` used to answer
+        ``Cache-Control: only-if-cached`` requests.
+
+        The hit rules (method, Vary, freshness and integrity
+        verification) are identical, but the cache is never modified:
+        entries that :meth:`cached_request` would purge are left in
+        place.
+        """
+        return self._cached_request(request, prune=False)
+
+    def _cached_request(
+        self, request: PreparedRequest, prune: bool
+    ) -> HTTPResponse | Literal[False]:
         assert request.url is not None
         cache_url = self.cache_url(request.url)
         logger.debug('Looking up "%s" in the cache', cache_url)
@@ -252,7 +271,8 @@ class CacheController:
                 # Without date or etag, the cached response can never be used
                 # and should be deleted.
                 logger.debug("Purging cached response: no date or etag")
-                self.cache.delete(cache_url)
+                if prune:
+                    self.cache.delete(cache_url)
             logger.debug("Ignoring cached response: no date")
             return False
 
@@ -310,7 +330,8 @@ class CacheController:
         # we're not fresh. If we don't have an Etag, clear it out
         if "etag" not in headers:
             logger.debug('The cached response is "stale" with no etag, purging')
-            self.cache.delete(cache_url)
+            if prune:
+                self.cache.delete(cache_url)
 
         # return the original handler
         return False

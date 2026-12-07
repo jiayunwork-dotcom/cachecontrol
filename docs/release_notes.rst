@@ -10,6 +10,18 @@
 Unreleased
 ==========
 
+* Honor the ``Cache-Control: only-if-cached`` request directive.  A
+  request carrying the standalone directive (no value, directive name
+  matched case-insensitively) is answered from the cache only: a cache
+  hit is returned as usual, while a cache miss yields a synthesized
+  ``504 Gateway Timeout`` response (empty body, ``from_cache ==
+  False``) instead of contacting the origin server.  The cache-only
+  check never modifies the cache, never adds conditional request
+  headers and never initiates a transport.  Sessions wrapped with
+  ``CacheControl(...)`` keep the whole redirect chain cache-only once
+  the first hop carries the directive, and answer 504 for hops whose
+  adapter is not a ``CacheControlAdapter`` without calling it.
+
 * Add an optional ``integrity_key`` (exactly 32 bytes of ``bytes``) to
   ``SeparateBodyFileCache``.  When enabled, entries are HMAC-SHA256
   authenticated over the cache key, response status/headers, Vary selection
