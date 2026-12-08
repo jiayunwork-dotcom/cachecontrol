@@ -10,6 +10,25 @@
 Unreleased
 ==========
 
+* Add opt-in byte-range fragment caching to ``SeparateBodyFileCache`` via
+  ``cache_ranges=True`` (which requires the 32-byte ``integrity_key``; any
+  non-``bool`` value or enabling without a key raises ``ValueError``).
+  Eligible single-range ``GET`` requests with a quoted strong ``If-Range``
+  ETag bypass the whole-package cache and preserve their headers on origin
+  requests; fully read, validated ``206`` fragments (matching ETag and
+  ``Content-Range``, exact body length, no ``Vary``/``Set-Cookie``/
+  ``Content-Encoding``, and ``Cache-Control: public, max-age=M`` with
+  positive integer ``M``) are HMAC-authenticated over the normalized URL,
+  ETag, range, total length, expiry and body, expire ``M`` seconds after
+  collection, and are assembled into a ``206`` hit (``from_cache=True``)
+  from verified unexpired fragments sharing URL, ETag and total length.
+  Conflicting fragments clear the ETag group and are discarded; successful
+  ``PUT``/``PATCH``/``DELETE`` clear a URL's fragments and an in-flight
+  range GET cannot republish after invalidation; shared directories see
+  atomic publication/hit/invalidation and streamed hits pin the bytes
+  authenticated at hit time.  ``cache_ranges=False`` (the default) preserves
+  all previous behaviour.
+
 * Add an optional ``integrity_key`` (exactly 32 bytes of ``bytes``) to
   ``SeparateBodyFileCache``.  When enabled, entries are HMAC-SHA256
   authenticated over the cache key, response status/headers, Vary selection

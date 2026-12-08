@@ -171,6 +171,128 @@ the conditional headers did not originate from a verified entry.
   appear as misses (they are replaced as responses are fetched again).
 
 
+Resuming downloads with byte-range fragments
+--------------------------------------------
+
+A downloader that fetches a large resource in fixed-size pieces can reuse
+those pieces to answer *any* requested interval -- including intervals that
+cross piece boundaries.  Pass ``cache_ranges=True`` together with an
+``integrity_key`` to ``SeparateBodyFileCache`` and hand the cache to
+``CacheControl`` as usual::
+
+  import secrets
+
+  import requests
+  from cachecontrol import CacheControl
+  from cachecontrol.caches import SeparateBodyFileCache
+
+  integrity_key = secrets.token_bytes(32)  # share with every process using the dir
+  segments = SeparateBodyFileCache(
+      ".web_cache",
+      integrity_key=integrity_key,
+      cache_ranges=True,
+  )
+  sess = CacheControl(requests.Session(), cache=segments)
+
+  url = "https://example.com/big-file.bin"
+  etag = '"big-file-v1"'  # the strong ETag of the complete representation
+
+  # Fetch one chunk exactly like a resumable downloader would.
+  r = sess.get(
+      url,
+      headers={"Range": "bytes=0-1048575", "If-Range": etag},
+  )
+  assert r.status_code == 206
+  chunk = r.content
+
+  # Later, a request for an interval spanning several stored chunks is
+  # assembled from the verified fragments already on disk.
+  r = sess.get(
+      url,
+      headers={"Range": "bytes=0-2097151", "If-Range": etag},
+  )
+  assert r.from_cache is True
+  assert r.status_code == 206
+  assert r.headers["Content-Range"] == "bytes 0-2097151/<total-length>"
+  assert r.content == <the requested bytes>
+
+``cache_ranges`` defaults to ``False``; with it off (or without the option)
+CacheControl behaves exactly as before, and ``Range`` requests continue to
+bypass the whole-package cache.  ``cache_ranges`` must be a real ``bool``
+(passing ``1``, ``"true"`` or ``None`` raises ``ValueError``), and enabling
+it without an ``integrity_key`` also raises ``ValueError`` -- every fragment
+is authenticated with the key.
+
+Which requests participate
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A ``GET`` can query and write fragments only when all of the following hold:
+
+* the request carries exactly one byte range of the form
+  ``Range: bytes=A-B`` with ``0 <= A <= B`` (suffix ranges such as
+  ``bytes=-500``, open-ended ranges such as ``bytes=0-`` and comma-separated
+  range sets are not handled);
+* ``If-Range`` is a non-empty strong ETag enclosed in double quotes, for
+  example ``If-Range: "big-file-v1"``;
+* the request has no ``Authorization``, ``Cookie`` or ``Cache-Control``
+  header and no other ``If-*`` header (``If-None-Match``,
+  ``If-Modified-Since``, ``If-Match``, ...).
+
+Eligible range requests always bypass the ordinary whole-response cache, and
+when they go to the origin the request headers are sent unchanged.  Every
+other ``Range`` request is passed through to the server and its response is
+delivered as-is; it never creates a fragment.
+
+Which ``206`` responses are stored
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Only a fully read ``206 Partial Content`` is collected as a fragment, and
+only when:
+
+* its ``ETag`` equals the request's ``If-Range`` value;
+* its ``Content-Range`` is ``bytes A-B/N`` for the same ``A-B`` requested,
+  with ``B < N`` (``N`` is the total representation length);
+* the collected body is exactly ``B - A + 1`` bytes long;
+* it has no ``Vary``, ``Set-Cookie`` or ``Content-Encoding`` header;
+* its ``Cache-Control`` contains ``public`` and ``max-age=M`` where ``M`` is
+  a positive integer.
+
+The fragment expires ``M`` seconds after its body was completely collected.
+The authenticator covers the normalized URL, ETag, interval, total length,
+expiry time and the raw body bytes.
+
+Assembly, conflicts and concurrency
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A range hit uses only fragments with the same normalized URL, the same
+ETag and the same total length that are still unexpired and pass HMAC
+verification.  When those fragments completely cover ``[A, B]``, CacheControl
+returns a synthesized ``206`` with the requested body and ``ETag``,
+``Content-Range: bytes A-B/N`` and ``Content-Length: B-A+1``, with
+``response.from_cache is True``.  If coverage is incomplete, the request goes
+to the origin and the new ``206`` is collected.
+
+If a new fragment conflicts with an unexpired verified sibling of the same
+URL and ETag -- a different total length, or overlapping bytes that differ
+-- the whole ETag group is cleared and the new fragment is discarded (the
+origin response itself is still delivered to the caller).  Expired or
+tampered siblings are never used as sources or conflict witnesses.
+
+All fragment publication, lookup and invalidation operate on atomic
+``os.replace`` commit points under a cross-process file lock for group
+mutations, so processes sharing one directory observe only complete fragments.
+A successful ``PUT``, ``PATCH`` or ``DELETE`` clears every fragment for that
+URL; a range ``GET`` that had already gone to the origin before the
+invalidation is gated by a durable group epoch and does not publish its late
+fragment afterwards.  A streamed cache hit (``stream=True``) reads the exact
+bytes authenticated at hit time from pinned fragment file handles, so other
+processes or threads can still write new fragments or clear the group while
+the response is being consumed.
+
+Plain ``GET`` requests without a ``Range`` header continue to use the
+ordinary whole-package cache unchanged.
+
+
 RedisCache
 ==========
 

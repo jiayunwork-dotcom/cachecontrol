@@ -17,16 +17,22 @@ from email.utils import parsedate_tz
 from typing import IO, TYPE_CHECKING, Collection, Mapping, cast
 
 from requests.structures import CaseInsensitiveDict
+from urllib3 import HTTPResponse
 
 from cachecontrol.cache import DictCache, SeparateBodyBaseCache
 from cachecontrol.integrity import IntegrityProtectedCache
+from cachecontrol.ranges import (
+    RangeHit,
+    RangeRequest,
+    parse_range_request,
+    validate_range_response,
+)
 from cachecontrol.serialize import Serializer
 
 if TYPE_CHECKING:
     from typing import Literal
 
     from requests import PreparedRequest
-    from urllib3 import HTTPResponse
 
     from cachecontrol.cache import BaseCache
 
@@ -341,6 +347,160 @@ class CacheController:
                 new_headers["If-Modified-Since"] = headers["Last-Modified"]
 
         return new_headers, integrity_token
+
+    # ------------------------------------------------------------------
+    # Byte-range fragment caching (SeparateBodyFileCache(cache_ranges=True))
+    # ------------------------------------------------------------------
+
+    def range_request_info(self, request: PreparedRequest) -> RangeRequest | None:
+        """Return the parsed eligible range shape, or ``None``.
+
+        Range fragment handling is only active for a ``GET`` when the
+        configured cache exposes the ``cache_ranges`` capability and the
+        request matches the strict single-range/If-Range rules.
+        """
+        if request.method != "GET":
+            return None
+        if not getattr(self.cache, "cache_ranges", False):
+            return None
+        return parse_range_request(request.headers)
+
+    def begin_range_fetch(self, request: PreparedRequest) -> int:
+        """Capture the URL group epoch before a range request goes upstream."""
+        assert request.url is not None
+        cache_url = self.cache_url(request.url)
+        begin = getattr(self.cache, "begin_range_fetch", None)
+        if not callable(begin):
+            return 0
+        try:
+            return int(begin(cache_url))
+        except Exception:  # pragma: no cover - defensive cache failure
+            logger.debug("Could not read range invalidation epoch", exc_info=True)
+            return 0
+
+    def cached_range_request(
+        self,
+        request: PreparedRequest,
+        info: RangeRequest | None = None,
+    ) -> HTTPResponse | None:
+        """Return a synthesized ``206`` assembled from verified fragments.
+
+        Returns ``None`` when the request is not eligible or the stored
+        fragments do not completely cover the requested interval.
+        """
+        if info is None:
+            info = self.range_request_info(request)
+        if info is None:
+            return None
+
+        lookup = getattr(self.cache, "lookup_range", None)
+        if not callable(lookup):
+            return None
+
+        assert request.url is not None
+        cache_url = self.cache_url(request.url)
+        try:
+            hit: RangeHit | None = lookup(cache_url, info)
+        except Exception:
+            logger.warning("Range fragment lookup failed", exc_info=True)
+            return None
+
+        if hit is None:
+            logger.debug(
+                "No verified fragment coverage for %s bytes=%s-%s",
+                cache_url,
+                info.start,
+                info.end,
+            )
+            return None
+
+        length = hit.end - hit.start + 1
+        headers = {
+            "ETag": hit.etag,
+            "Content-Range": f"bytes {hit.start}-{hit.end}/{hit.total}",
+            "Content-Length": str(length),
+        }
+        logger.debug(
+            "Assembling range %s-%s/%s from cached fragments",
+            hit.start,
+            hit.end,
+            hit.total,
+        )
+        return HTTPResponse(
+            body=cast(IO[bytes], hit.reader),
+            headers=headers,
+            status=206,
+            version=11,
+            reason="Partial Content",
+            preload_content=False,
+            decode_content=False,
+            request_method="GET",
+            request_url=request.url,
+        )
+
+    def cache_range_response(
+        self,
+        request: PreparedRequest,
+        response_or_ref: HTTPResponse | weakref.ReferenceType[HTTPResponse],
+        body: bytes | bytearray | memoryview | None = None,
+        fetch_epoch: int | None = None,
+    ) -> None:
+        """Validate and store a fully read eligible ``206`` as a fragment.
+
+        This is invoked from the response stream teeing wrapper once the
+        origin body has been completely collected.  Any failure here is
+        logged and never affects delivery of the origin response.
+        """
+        if isinstance(response_or_ref, weakref.ReferenceType):
+            response = response_or_ref()
+            if response is None:
+                return
+        else:
+            response = response_or_ref
+
+        if not getattr(self.cache, "cache_ranges", False):
+            return
+
+        info = parse_range_request(request.headers)
+        if info is None:
+            return
+
+        body_length = 0 if body is None else len(body)
+        spec = validate_range_response(
+            info,
+            response.headers,
+            body_length,
+            status=int(response.status),
+        )
+        if spec is None:
+            logger.debug(
+                "Range response for %s did not satisfy fragment storage rules",
+                request.url,
+            )
+            return
+
+        assert request.url is not None
+        cache_url = self.cache_url(request.url)
+        # The fragment expires M seconds after collection completed.
+        expires_at = time.time() + spec.max_age
+
+        store = getattr(self.cache, "store_range_segment", None)
+        if not callable(store):
+            return
+        try:
+            outcome = store(
+                cache_url,
+                info,
+                start=spec.start,
+                end=spec.end,
+                total=spec.total,
+                expires_at=expires_at,
+                body=body if body is not None else b"",
+                fetch_epoch=fetch_epoch,
+            )
+            logger.debug("Range fragment stored: %s", outcome)
+        except Exception:
+            logger.warning("Failed to store range fragment", exc_info=True)
 
     def _cache_set(
         self,

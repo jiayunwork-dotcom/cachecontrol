@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import functools
-import types
 import weakref
 import zlib
 from typing import TYPE_CHECKING, Any, Collection, Mapping
@@ -56,6 +55,19 @@ class CacheControlAdapter(HTTPAdapter):
             PreparedRequest, bytes
         ] = weakref.WeakKeyDictionary()
 
+        # Durable URL-group invalidation epoch captured before each eligible
+        # range request goes to origin.  The range fragment capture callback
+        # passes it back to the cache so a PUT/PATCH/DELETE (or a clearing
+        # process) that landed while the GET was in flight prevents the late
+        # fragment from being published.
+        self._range_fetch_epochs: weakref.WeakKeyDictionary[
+            PreparedRequest, int
+        ] = weakref.WeakKeyDictionary()
+
+    @staticmethod
+    def _range_caching_enabled(cache: BaseCache) -> bool:
+        return bool(getattr(cache, "cache_ranges", False))
+
     def send(
         self,
         request: PreparedRequest,
@@ -72,6 +84,21 @@ class CacheControlAdapter(HTTPAdapter):
         """
         cacheable = cacheable_methods or self.cacheable_methods
         if request.method in cacheable:
+            # Byte-range fragment assembly takes precedence for the strict
+            # eligible Range shape.  Range requests otherwise bypass the
+            # whole-package cache (see CacheController._load_cache_entry).
+            range_info = None
+            if self._range_caching_enabled(self.cache):
+                range_info = self.controller.range_request_info(request)
+                if range_info is not None:
+                    cached_range = self.controller.cached_range_request(
+                        request, info=range_info
+                    )
+                    if cached_range is not None:
+                        return self.build_response(
+                            request, cached_range, from_cache=True
+                        )
+
             try:
                 cached_response = self.controller.cached_request(request)
             except zlib.error:
@@ -92,6 +119,16 @@ class CacheControlAdapter(HTTPAdapter):
                 self._conditional_tokens[request] = integrity_token
             else:
                 self._conditional_tokens.pop(request, None)
+
+            # Arm the range-fragment invalidation gate for an eligible range
+            # request that missed the fragment cache and is about to hit the
+            # network with its original headers untouched.
+            if range_info is not None:
+                self._range_fetch_epochs[request] = (
+                    self.controller.begin_range_fetch(request)
+                )
+            else:
+                self._range_fetch_epochs.pop(request, None)
 
         resp = super().send(request, stream, timeout, verify, cert, proxies)
 
@@ -151,11 +188,25 @@ class CacheControlAdapter(HTTPAdapter):
             else:
                 # Wrap the response file with a wrapper that will cache the
                 #   response when the stream has been consumed.
+                range_epoch = self._range_fetch_epochs.get(request)
+                if range_epoch is not None and response.status == 206:
+                    # Eligible range request: tee the fully collected 206
+                    # into an authenticated range fragment (validation rules
+                    # are applied by the controller/cache).  The origin
+                    # response itself is delivered untouched.
+                    cache_callback = functools.partial(
+                        self.controller.cache_range_response,
+                        request,
+                        weakref.ref(response),
+                        fetch_epoch=range_epoch,
+                    )
+                else:
+                    cache_callback = functools.partial(
+                        self.controller.cache_response, request, weakref.ref(response)
+                    )
                 response._fp = CallbackFileWrapper(  # type: ignore[assignment]
                     response._fp,  # type: ignore[arg-type]
-                    functools.partial(
-                        self.controller.cache_response, request, weakref.ref(response)
-                    ),
+                    cache_callback,
                 )
                 if response.chunked:
                     super_update_chunk_length = response.__class__._update_chunk_length
@@ -182,6 +233,16 @@ class CacheControlAdapter(HTTPAdapter):
             assert request.url is not None
             cache_url = self.controller.cache_url(request.url)
             self.cache.delete(cache_url)
+            # Range fragments live in a separate authenticated store and are
+            # keyed by normalized URL as well; a successful mutation clears
+            # every fragment group for this URL in every sharing process.
+            clear_range_segments = getattr(
+                self.cache, "clear_range_segments", None
+            )
+            if self._range_caching_enabled(self.cache) and callable(
+                clear_range_segments
+            ):
+                clear_range_segments(cache_url)
 
         # Give the request a from_cache attr to let people use it
         resp.from_cache = from_cache  # type: ignore[attr-defined]
